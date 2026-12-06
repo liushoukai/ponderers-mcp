@@ -1,6 +1,7 @@
 # 🦉 Ponderers MCP Server
 
-[![MCP Badge](https://lobehub.com/badge/mcp/liushoukai-ponderers-mcp)](https://lobehub.com/mcp/liushoukai-ponderers-mcp)
+[![npm version](https://img.shields.io/npm/v/@liushoukai/ponderers-mcp)](https://www.npmjs.com/package/@liushoukai/ponderers-mcp)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 
 A Model Context Protocol (MCP) server implemented in Rust using the official rmcp SDK, providing a collection of utility tools.
 
