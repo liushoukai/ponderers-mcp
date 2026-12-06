@@ -4,8 +4,10 @@
 
 const https = require('https');
 const http = require('http');
+const tls = require('tls');
 const { URL } = require('url');
 const fs = require('fs');
+const { execFileSync } = require('child_process');
 const { promisify } = require('util');
 const { pipeline } = require('stream');
 
@@ -26,36 +28,120 @@ function delay(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function download(url, dest, remainingRedirects = 10) {
+// Resolve proxy URL for the given target protocol.
+function getProxyUrl(protocol) {
+  if (protocol === 'https:') {
+    return process.env.HTTPS_PROXY || process.env.https_proxy ||
+      process.env.HTTP_PROXY || process.env.http_proxy || '';
+  }
+  return process.env.HTTP_PROXY || process.env.http_proxy || '';
+}
+
+// Open a TLS socket through an HTTP CONNECT proxy tunnel.
+function openHttpsProxyTunnel(proxyUrl, targetUrl) {
   return new Promise((resolve, reject) => {
-    if (remainingRedirects <= 0) {
-      reject(new Error('Too many redirects'));
-      return;
+    const proxy = new URL(proxyUrl);
+    const targetPort = targetUrl.port || 443;
+    const authority = `${targetUrl.hostname}:${targetPort}`;
+    const headers = { Host: authority };
+
+    if (proxy.username || proxy.password) {
+      const auth = Buffer.from(
+        `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`
+      ).toString('base64');
+      headers['Proxy-Authorization'] = `Basic ${auth}`;
     }
 
-    const parsedUrl = new URL(url);
-    const protocol = parsedUrl.protocol === 'https:' ? https : http;
-    const proxy = process.env.HTTPS_PROXY || process.env.https_proxy ||
-                  process.env.HTTP_PROXY || process.env.http_proxy;
-
-    const options = {
-      headers: { 'User-Agent': 'ponderers-mcp-installer' },
+    const proxyClient = proxy.protocol === 'https:' ? https : http;
+    const req = proxyClient.request({
+      host: proxy.hostname,
+      port: proxy.port || (proxy.protocol === 'https:' ? 443 : 80),
+      method: 'CONNECT',
+      path: authority,
+      headers,
       timeout: DOWNLOAD_TIMEOUT,
-    };
+    });
 
-    if (proxy && parsedUrl.protocol === 'https:') {
-      process.stderr.write('Proxy detected, but https-proxy-agent is required for full proxy support\n');
-    }
+    req.on('connect', (res, socket) => {
+      if (res.statusCode !== 200) {
+        socket.destroy();
+        reject(new Error(`Proxy CONNECT failed: HTTP ${res.statusCode}`));
+        return;
+      }
+      const tlsSocket = tls.connect({
+        socket,
+        servername: targetUrl.hostname,
+      });
+      resolve(tlsSocket);
+    });
 
-    const request = protocol.get(url, options, (response) => {
+    req.on('error', reject);
+    req.on('timeout', () => {
+      req.destroy();
+      reject(new Error('Proxy connection timed out'));
+    });
+    req.end();
+  });
+}
+
+// Ad-hoc sign downloaded macOS binaries so Apple Silicon does not SIGKILL them.
+function signMacBinary(dest) {
+  if (process.platform !== 'darwin') {
+    return;
+  }
+  try {
+    execFileSync('codesign', ['--force', '--sign', '-', dest], { stdio: 'ignore' });
+  } catch (_) {
+    // Ignore if codesign is unavailable.
+  }
+}
+
+async function download(url, dest, remainingRedirects = 10) {
+  if (remainingRedirects <= 0) {
+    throw new Error('Too many redirects');
+  }
+
+  const parsedUrl = new URL(url);
+  const proxyUrl = getProxyUrl(parsedUrl.protocol);
+  const options = {
+    headers: { 'User-Agent': 'ponderers-mcp-installer' },
+    timeout: DOWNLOAD_TIMEOUT,
+  };
+
+  let request;
+  if (proxyUrl && parsedUrl.protocol === 'https:') {
+    const tlsSocket = await openHttpsProxyTunnel(proxyUrl, parsedUrl);
+    options.createConnection = () => tlsSocket;
+    options.agent = false;
+    request = https.get(url, options);
+  } else if (proxyUrl && parsedUrl.protocol === 'http:') {
+    const proxy = new URL(proxyUrl);
+    request = http.request({
+      host: proxy.hostname,
+      port: proxy.port || 80,
+      path: url,
+      headers: { ...options.headers, Host: parsedUrl.host },
+      timeout: DOWNLOAD_TIMEOUT,
+    });
+    request.end();
+  } else {
+    const protocol = parsedUrl.protocol === 'https:' ? https : http;
+    request = protocol.get(url, options);
+  }
+
+  return new Promise((resolve, reject) => {
+    request.on('response', (response) => {
       const { statusCode } = response;
 
       if (statusCode === 301 || statusCode === 302 || statusCode === 307 || statusCode === 308) {
-        return download(response.headers.location, dest, remainingRedirects - 1)
+        response.resume();
+        download(response.headers.location, dest, remainingRedirects - 1)
           .then(resolve).catch(reject);
+        return;
       }
 
       if (statusCode !== 200) {
+        response.resume();
         reject(new Error(`Download failed: HTTP ${statusCode}`));
         return;
       }
@@ -72,12 +158,13 @@ function download(url, dest, remainingRedirects = 10) {
 
       response.on('data', (chunk) => {
         downloaded += chunk.length;
-        if (totalSize) {
-          const percent = Math.floor((downloaded / totalSize) * 100);
-          if (percent >= lastPercent + 10) {
-            process.stderr.write(`\rProgress: ${percent}%`);
-            lastPercent = percent;
-          }
+        if (!totalSize) {
+          return;
+        }
+        const percent = Math.floor((downloaded / totalSize) * 100);
+        if (percent >= lastPercent + 10) {
+          process.stderr.write(`\rProgress: ${percent}%`);
+          lastPercent = percent;
         }
       });
 
@@ -87,6 +174,7 @@ function download(url, dest, remainingRedirects = 10) {
           if (process.platform !== 'win32') {
             fs.chmodSync(dest, '755');
           }
+          signMacBinary(dest);
           resolve();
         })
         .catch(reject);
@@ -114,17 +202,14 @@ async function downloadWithRetry(url, dest) {
       if (fs.existsSync(dest)) {
         try { fs.unlinkSync(dest); } catch (_) {}
       }
-      if (attempt === MAX_RETRIES) throw err;
+      if (attempt === MAX_RETRIES) {
+        throw err;
+      }
     }
   }
 }
 
-/**
- * Download the platform binary for the given version to dest.
- * @param {string} version  Package version, e.g. "1.0.1"
- * @param {string} binName  Binary filename, e.g. "ponderers-mcp-darwin-arm64"
- * @param {string} dest     Destination file path
- */
+// Download the platform binary for the given version to dest.
 async function downloadBinary(version, binName, dest) {
   const url = buildDownloadUrl(version, binName);
   process.stderr.write(`Downloading binary: ${binName}\n`);
