@@ -1,5 +1,5 @@
 use rmcp::*;
-use rmcp::model::{CallToolResult, ServerInfo, ServerCapabilities, Content};
+use rmcp::model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use schemars::JsonSchema;
@@ -45,7 +45,7 @@ impl ToolsServer {
                         .unwrap_or_default();
                     output.push_str(&format!("{} | {} | {}\n", model.id, model.name, created));
                 }
-                Ok(CallToolResult::success(vec![Content::text(output)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(output)]))
             }
             Err(e) => {
                 tracing::error!("获取 OpenRouter 模型列表失败: {}", e);
@@ -65,7 +65,7 @@ impl ToolsServer {
         match crate::fetch_openrouter_model(&params.id).await {
             Ok(Some(model)) => {
                 tracing::info!("成功获取模型详情: {}", model.id);
-                Ok(CallToolResult::success(vec![Content::text(model.to_string())]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(model.to_string())]))
             }
             Ok(None) => {
                 Err(ErrorData::invalid_params(format!("未找到模型: {}", params.id), None))
@@ -86,7 +86,7 @@ impl ToolsServer {
         match crate::fetch_ip_info().await {
             Ok(ip_info) => {
                 tracing::info!("成功获取 IP 信息: {}", ip_info);
-                let content = Content::text(ip_info.to_string());
+                let content = ContentBlock::text(ip_info.to_string());
                 Ok(CallToolResult::success(vec![content]))
             }
             Err(e) => {
@@ -100,11 +100,8 @@ impl ToolsServer {
 // 使用 tool_handler 宏自动实现工具请求处理
 #[tool_handler]
 impl ServerHandler for ToolsServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo {
-            instructions: Some("通用工具集，提供公网 IP 查询、OpenRouter 模型列表及详情查询等功能".into()),
-            capabilities: ServerCapabilities::builder().enable_tools().build(),
-            ..Default::default()
-        }
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_instructions("通用工具集，提供公网 IP 查询、OpenRouter 模型列表及详情查询等功能")
     }
 }
